@@ -1,0 +1,75 @@
+name: DobriiNews Pinterest 24/7 Autopilot
+
+on:
+  schedule:
+    - cron: "15 7 * * *"   # 09:15 Kyiv (EET)
+    - cron: "15 12 * * *"  # 14:15 Kyiv (EET)
+    - cron: "45 17 * * *"  # 19:45 Kyiv (EET)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish_due_pin:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout dobriinews-media
+        uses: actions/checkout@v4
+
+      - name: Publish at most 1 due Pin to Make.com Webhook
+        env:
+          MAKE_PINTEREST_WEBHOOK: ${{ secrets.MAKE_PINTEREST_WEBHOOK }}
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, sys, urllib.request
+          wh = (os.environ.get("MAKE_PINTEREST_WEBHOOK") or "").strip()
+          if not wh:
+              print("MAKE_PINTEREST_WEBHOOK secret not set yet — skipping cleanly.")
+              sys.exit(0)
+          qpath = "pinterest/queue.json"
+          if not os.path.exists(qpath):
+              print("No pinterest/queue.json — skipping.")
+              sys.exit(0)
+          queue = json.load(open(qpath, "r", encoding="utf-8"))
+          now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
+          due = [x for x in queue if x.get("status") == "pending" and float(x.get("planned_ts", 0)) <= now_ts]
+          due.sort(key=lambda x: float(x.get("planned_ts", 0)))
+          if not due:
+              print("No due pins at this slot.")
+              sys.exit(0)
+          item = due[0]
+          payload = json.dumps({
+              "pin_id": item["pin_id"],
+              "board_key": item["board_key"],
+              "board_name": item["board_name"],
+              "board_id": item.get("board_id", ""),
+              "image_url": item["image_url"],
+              "title": item["title"],
+              "description": item["description"],
+              "link": item["link"],
+              "alt_text": item.get("alt_text", item["title"]),
+          }, ensure_ascii=False).encode("utf-8")
+          req = urllib.request.Request(wh, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+          with urllib.request.urlopen(req, timeout=25) as resp:
+              if not (200 <= resp.status < 300):
+                  raise RuntimeError(f"Webhook returned HTTP {resp.status}")
+              print("Make.com response:", resp.read().decode("utf-8", errors="ignore")[:200])
+          item["status"] = "published"
+          item["published_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+          with open(qpath, "w", encoding="utf-8") as f:
+              json.dump(queue, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          print(f"Published pin: {item['pin_id']} -> {item['board_name']}")
+          PY
+
+      - name: Commit updated queue state
+        run: |
+          git config user.name "DobriiNews Autopilot"
+          git config user.email "autopilot@dobriinews.local"
+          git add pinterest/queue.json
+          if ! git diff --cached --quiet; then
+            git commit -m "pinterest autopilot: mark due pin published [skip ci]"
+            git pull --rebase origin main
+            git push origin main
+          fi
